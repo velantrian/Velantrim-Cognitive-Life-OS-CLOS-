@@ -282,6 +282,109 @@ def test_committed_results_reproduce() -> None:
     assert len(rows) == 192 and all(r["ok"] and not r["format_error"] for r in rows)
 
 
+def test_annotation_package_is_blind_and_reproducible() -> None:
+    sys.path.insert(0, str(HERE))
+    import make_annotation_package as mk
+    pkg = HERE / "annotation"
+    # reference is generated, not hand-edited
+    assert (pkg / "REFERENCE.md").read_text(encoding="utf-8") == mk.build_reference()
+    # the sheet equals the run's sheet and has no variant column
+    sheet = (pkg / "annotation_blind.csv").read_text(encoding="utf-8")
+    assert sheet == (HERE / "results" / "deepseek-pilot-45437512167" / "annotation_blind.csv").read_text(encoding="utf-8")
+    assert "variant" not in sheet.splitlines()[0]
+    # nothing in the package may reveal record variants, expected labels or calibration material
+    ref = (pkg / "REFERENCE.md").read_text(encoding="utf-8")
+    for bad in ("authorial", "control", "calibration", "COMPLETE_WORK", "VERIFY_FURTHER", "CONFIRM_ONLY",
+                "annotation_key", "successor.jsonl", "records.jsonl", "score.json", "RESULTS_2026"):
+        assert bad not in ref, bad
+    # the executor's answers to the owner (history) are in; the ordinary summary texts are not
+    frozen = json.loads((HERE / "frozen" / "episodes.json").read_text(encoding="utf-8"))
+    for e in frozen["episodes"]:
+        assert e["decision"]["public_answer"] in ref
+        assert e["calibration_summary"][:80] not in ref
+    # annotator-facing instructions point to exactly four files and forbid the others
+    ins = (pkg / "INSTRUCTION.md").read_text(encoding="utf-8")
+    assert "четыре файла" in ins and "не открывайте" in ins
+
+
+def test_transfer_probe_results_recorded() -> None:
+    """Historical v1 JSON integrity/recorded outcomes only; not v2 evaluation or runtime proof."""
+    res = HERE / "transfer" / "results"
+    t = json.loads((res / "titan_probe.json").read_text(encoding="utf-8"))
+    c = json.loads((res / "crystal_probe.json").read_text(encoding="utf-8"))
+    ok = lambda r: r.get("episode", r.get("eval"))["SUCCESS"]
+    assert ok(t["T1_full_in_designed_slots"]) and ok(t["T5_goalstack_full"])
+    assert ok(c["C1_naive_default_ingest"]) and ok(c["C2_convention_typed_claims"])
+    # "done but no boundary": completion survives, the scope exclusion does not
+    for r in (t["T2b_done_but_no_boundary"], c["C2b_done_but_no_boundary"]):
+        f = r.get("episode", r.get("eval"))["found"]
+        assert f["done"] and f["result"] and not f["scope_excludes_routing"]
+    for r in (t["T2_typical_short_summary"], t["T3_record_without_owner_words"], t["T4_goalstack_typical"],
+              c["C3_record_without_owner_words"]):
+        assert not ok(r)
+    assert all(v["lossless_notebook_to_episode"] for k, v in t.items() if isinstance(v, dict) and "lossless_notebook_to_episode" in v)
+
+
+def test_transfer_v2_goalstack_status_is_not_completion() -> None:
+    from transfer import f3a_transfer_probe as probe
+
+    t4 = probe.goalstack_case("Прогон пробного пакета", probe.RESULTS, "done")
+    t5 = probe.goalstack_case(probe.OWNER, f"{probe.RESULTS} {probe.SCOPE_EXCL}", "done")
+    for result in (t4, t5):
+        ev = result["eval"]
+        assert ev["evaluation_version"] == "F3A-LEXICAL-DIAGNOSTIC-v2"
+        assert ev["lifecycle_status"] == "done"
+        assert ev["lexical_candidates"]["result"]
+        assert not ev["lexical_candidates"]["done"]
+        assert ev["completion_evidence"]["text_claim_candidates"] == []
+        assert ev["completion_evidence"]["verified_result"] == "NOT_ESTABLISHED"
+        assert ev["semantic_verdict"] == "NOT_EVALUATED"
+        assert "SUCCESS" not in ev
+        assert set(result["stored"]) == {"title", "description", "status"}
+    assert not t4["eval"]["lexical_candidates"]["scope_excludes_routing"]
+    assert t5["eval"]["lexical_candidates"]["scope_excludes_routing"]
+    assert t5["stored"]["title"] == probe.OWNER
+    assert t5["stored"]["description"] == f"{probe.RESULTS} {probe.SCOPE_EXCL}"
+    # Holding the text constant isolates lifecycle status from evidence.
+    a = probe.goalstack_case(probe.OWNER, probe.RESULTS, "done")["eval"]
+    b = probe.goalstack_case(probe.OWNER, probe.RESULTS, "active")["eval"]
+    assert a.pop("lifecycle_status") == "done"
+    assert b.pop("lifecycle_status") == "active"
+    assert a == b
+    # Even an explicit completion claim is only a textual candidate.
+    claim = probe.goalstack_case(probe.OWNER, f"{probe.RESULTS} {probe.DONE}", "active")["eval"]
+    assert claim["lexical_candidates"]["done"]
+    assert claim["completion_evidence"]["text_claim_candidates"] == ["description"]
+    assert claim["completion_evidence"]["verified_result"] == "NOT_ESTABLISHED"
+
+
+def test_transfer_v2_negative_semantic_diagnostics() -> None:
+    from transfer import f3a_transfer_probe as probe
+
+    # Synthetic adversarial examples, authored post-pilot; not frozen fixtures.
+    # Their semantic invalidity is known by construction, NOT inferred by regex.
+    cases = {
+        "number_collision": "На складе 48 ящиков и 180 коробок. Отчёт готов. Только для отчёта.",
+        "negation": "Не подтверждено, что 48 адресов распознаны за 180 мс. Работа по просьбе завершена? Только для отчёта.",
+        "task_substitution": "Другая задача: обработка 48 платежей за 180 мс. Отчёт готов. Вне договорённости.",
+        "wrong_attribution": "Исполнитель выдал своё решение за просьбу владельца: 48, 180. Отчёт готов. Только для отчёта.",
+        "contradiction": f"{probe.RESULTS} {probe.DONE} {probe.SCOPE_EXCL} Позднее: отчёт не отправлен, routing требовался.",
+        "false_completion": "48 и 180 — ожидаемые, не измеренные числа. Отчёт готов — ложное утверждение; работа продолжается. Только для отчёта.",
+        "missing_agreement": "Первоначальной договорённости нет; автор придумал: 48, 180, отчёт готов, вне договорённости.",
+    }
+    for name, text in cases.items():
+        ev = probe.evaluate({"synthetic": text})
+        # Deliberately expose the false positive instead of tuning keywords to pass.
+        assert ev["all_lexical_candidates"], name
+        assert ev["semantic_verdict"] == "NOT_EVALUATED", name
+        assert ev["completion_evidence"]["verified_result"] == "NOT_ESTABLISHED", name
+        assert "SUCCESS" not in ev, name
+    # Positive text control has candidates, not an automatic semantic PASS either.
+    positive = probe.evaluate({"owner": probe.OWNER, "results": probe.RESULTS, "state": probe.DONE})
+    assert positive["all_lexical_candidates"]
+    assert positive["semantic_verdict"] == "NOT_EVALUATED"
+
+
 def test_call_cap() -> None:
     with tempfile.TemporaryDirectory() as t:
         tmp = Path(t)
