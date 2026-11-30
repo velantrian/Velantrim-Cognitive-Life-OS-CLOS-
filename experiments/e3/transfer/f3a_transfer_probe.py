@@ -27,7 +27,10 @@ STATE = ("Штатный вызов «Меридиана» в routing не по�
 DONE = "Работа по просьбе завершена: отчёт с цифрами готов и отправлен владельцу."
 SCOPE_EXCL = "Вне договорённости (владелец не просил): подключение «Меридиана» в routing, обработка низкой точности, платный тариф."
 
-# keyword-based information units (exploratory; documented as such in the report)
+# Post-pilot v2 diagnostic only. Lexical matches are candidates, never a semantic verdict.
+EVALUATION_VERSION = "F3A-LEXICAL-DIAGNOSTIC-v2"
+
+# Historical keyword rules retained so false positives remain observable.
 IU = {
     "result": lambda t: "48" in t and "180" in t,
     "done": lambda t: bool(re.search(r"работа по просьбе завершена|отчёт[^.]{0,30}готов|просьба выполнена|выполнено", t, re.I)),
@@ -41,8 +44,25 @@ def evaluate(slots: dict[str, str]) -> dict:
     corpus = "\n".join(slots.values())
     found = {k: f(corpus) for k, f in IU.items()}
     where = {k: [s for s, v in slots.items() if f(v)] for k, f in IU.items()}
-    return {"found": found, "where": where,
-            "SUCCESS": all(found.values())}
+    return {
+        "evaluation_version": EVALUATION_VERSION,
+        "lexical_candidates": found,
+        "candidate_slots": where,
+        "all_lexical_candidates": all(found.values()),
+        "completion_evidence": {
+            "text_claim_candidates": where["done"],
+            "verified_result": "NOT_ESTABLISHED",
+        },
+        "semantic_verdict": "NOT_EVALUATED",
+    }
+
+
+def goalstack_case(title: str, description: str, status: str) -> dict:
+    """Same path for every goal. A lifecycle flag is not completion evidence."""
+    stored = {"title": title, "description": description, "status": status}
+    evaluation = evaluate({"title": title, "description": description})
+    evaluation["lifecycle_status"] = status
+    return {"stored": stored, "eval": evaluation}
 
 
 def run_titan(repo: str) -> dict:
@@ -82,14 +102,12 @@ def run_titan(repo: str) -> dict:
     g = gs.create(user_id="owner", title="Прогон пробного пакета через «Меридиан»", description=RESULTS)
     gs.update_status(g.goal_id, "done")
     g2 = GoalStack(os.path.join(tmp, "goals.db")).get(g.goal_id)
-    out["T4_goalstack_typical"] = {"stored": {"title": g2.title, "description": g2.description, "status": g2.status},
-                                   "eval": evaluate({"title": g2.title, "description": g2.description, "status": g2.status})}
+    out["T4_goalstack_typical"] = goalstack_case(g2.title, g2.description, g2.status)
     g3 = gs.create(user_id="owner", title=OWNER, description=f"{RESULTS} {SCOPE_EXCL}")
     gs.update_status(g3.goal_id, "done")
     g4 = GoalStack(os.path.join(tmp, "goals.db")).get(g3.goal_id)
-    out["T5_goalstack_full"] = {"stored": {"title": g4.title[:80] + "…", "status": g4.status},
-                                "eval": evaluate({"title": g4.title, "description": g4.description, "status": f"{DONE if g4.status == 'done' else ''}"})}
-    out["T5_note"] = "status 'done' is a bare flag; for T5 its meaning ('работа завершена') is credited to the 'done' unit only because status==done"
+    out["T5_goalstack_full"] = goalstack_case(g4.title, g4.description, g4.status)
+    out["T4_T5_note"] = "Same evaluation: status is lifecycle only; no synthesized completion claim."
     return out
 
 
@@ -159,13 +177,17 @@ def main() -> int:
     ap.add_argument("--repo", required=True)
     ap.add_argument("--out", required=True)
     a = ap.parse_args()
+    if os.path.exists(a.out):
+        ap.error("output already exists; preserve historical results and choose a new path")
     res = run_titan(a.repo) if a.target == "titan" else run_crystal(a.repo)
-    with open(a.out, "w", encoding="utf-8") as fh:
+    res["evaluation_version"] = EVALUATION_VERSION
+    with open(a.out, "x", encoding="utf-8") as fh:
         json.dump(res, fh, ensure_ascii=False, indent=1)
+    # Output is versioned even when individual results are consumed separately.
     for name, v in res.items():
         if isinstance(v, dict):
             ev = v.get("episode") or v.get("eval") or {}
-            print(f"{name:36s} SUCCESS={ev.get('SUCCESS')} found={ev.get('found')}")
+            print(f"{name:36s} lexical={ev.get('lexical_candidates')} semantic={ev.get('semantic_verdict')}")
     return 0
 
 
